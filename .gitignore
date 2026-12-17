@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+models/weights/
+weights/
+data/
+runs/
+.omc/
+.claude/
+*.pt
+*.onnx
+*.safetensors
+*.bin

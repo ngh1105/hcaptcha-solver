@@ -1,0 +1,1 @@
+"""FastAPI CapSolver-compatible gateway."""
