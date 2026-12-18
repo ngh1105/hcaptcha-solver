@@ -2,8 +2,25 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Any, Literal
+from urllib.parse import quote, unquote, urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+def parse_playwright_proxy(proxy_url: str) -> dict[str, str]:
+    """Split a proxy URL with embedded credentials into Playwright/Patchright's {server, username, password} dict."""
+    parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    cfg: dict[str, str] = {"server": f"{scheme}://{host}{port_part}"}
+    if parsed.username is not None:
+        cfg["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        cfg["password"] = unquote(parsed.password)
+    return cfg
 
 
 class TaskStatus(str, Enum):
@@ -31,10 +48,34 @@ class HCaptchaTaskPayload(BaseModel):
     websiteURL: str
     websiteKey: str
     proxy: str | None = None  # e.g. "http://user:pass@ip:port" or "socks5://ip:port"
+    proxyType: str | None = None  # CapSolver split fields: http | https | socks4 | socks5
+    proxyAddress: str | None = None
+    proxyPort: int | str | None = None
+    proxyLogin: str | None = None
+    proxyPassword: str | None = None
     userAgent: str | None = None
     isInvisible: bool = False
     enterprisePayload: dict[str, Any] | None = None  # supports {"rqdata": "..."}
     solveMode: Literal["hybrid", "browser"] = "hybrid"
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> HCaptchaTaskPayload:
+        if self.userAgent is not None and not self.userAgent.strip():
+            self.userAgent = None
+        if self.proxy is not None and not self.proxy.strip():
+            self.proxy = None
+        if not self.proxy and self.proxyAddress and self.proxyPort:
+            scheme = (self.proxyType or "http").strip().lower().rstrip(":/")
+            host = self.proxyAddress.strip()
+            port = str(self.proxyPort).strip()
+            if self.proxyLogin:
+                user_q = quote(self.proxyLogin, safe="")
+                pwd_q = quote(self.proxyPassword or "", safe="")
+                creds = f"{user_q}:{pwd_q}@"
+            else:
+                creds = ""
+            self.proxy = f"{scheme}://{creds}{host}:{port}"
+        return self
 
 
 class CreateTaskRequest(BaseModel):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,27 +15,53 @@ from solver.hsw.jwt_utils import parse_hsw_req
 
 
 def find_stealth_chrome_executable(explicit_path: str | None = None) -> str | None:
-    """Locate a full Chrome/Chromium binary on disk for --headless=new without HeadlessChrome leaks."""
+    """Locate a full Chrome/Chromium binary on Windows, Linux, or macOS for --headless=new."""
     if explicit_path and Path(explicit_path).is_file():
         return explicit_path
 
     for sys_path in (
+        # Windows
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        # Linux
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/chromium"),
+        Path("/usr/bin/chromium-browser"),
+        Path("/snap/bin/chromium"),
+        # macOS
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
     ):
         if sys_path.is_file():
             return str(sys_path)
 
+    for bin_name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(bin_name)
+        if found:
+            return found
+
     pw_env = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")) if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") else None
-    pw_roots = [p for p in (pw_env, Path.home() / "AppData" / "Local" / "ms-playwright") if p and p.is_dir()]
+    pw_roots = [
+        p
+        for p in (
+            pw_env,
+            Path.home() / "AppData" / "Local" / "ms-playwright",
+            Path.home() / ".cache" / "ms-playwright",
+            Path.home() / "Library" / "Caches" / "ms-playwright",
+        )
+        if p and p.is_dir()
+    ]
     for root in pw_roots:
-        for cand in sorted(root.glob("chromium-*/chrome-win*/chrome.exe"), reverse=True):
-            if cand.is_file():
-                return str(cand)
-        for cand in sorted(root.glob("chromium-*/chrome-linux*/chrome"), reverse=True):
-            if cand.is_file():
-                return str(cand)
+        for pattern in (
+            "chromium-*/chrome-win*/chrome.exe",
+            "chromium-*/chrome-linux*/chrome",
+            "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+        ):
+            for cand in sorted(root.glob(pattern), reverse=True):
+                if cand.is_file():
+                    return str(cand)
     return None
 
 
@@ -300,18 +327,22 @@ class HSWBrowserPool:
                         )
                         if still_dead:
                             await self._launch_browser()
-                    worker = await self._create_worker(worker.worker_id)
-                    if worker.worker_id < len(self._workers):
-                        self._workers[worker.worker_id] = worker
+                    fresh = await self._create_worker(worker.worker_id)
+                    worker.context = fresh.context
+                    worker.page = fresh.page
+                    worker.loaded_script_url = None
+                    worker.harness_url = fresh.harness_url
                 elif page_dead:
                     logger.warning(f"HSW worker #{worker.worker_id} page closed; recreating")
                     try:
                         await worker.context.close()
                     except Exception:
                         pass
-                    worker = await self._create_worker(worker.worker_id)
-                    if worker.worker_id < len(self._workers):
-                        self._workers[worker.worker_id] = worker
+                    fresh = await self._create_worker(worker.worker_id)
+                    worker.context = fresh.context
+                    worker.page = fresh.page
+                    worker.loaded_script_url = None
+                    worker.harness_url = fresh.harness_url
 
                 await asyncio.wait_for(
                     self._ensure_script(worker, hsw_url, version),

@@ -16,7 +16,7 @@ from PIL import Image
 from solver.config import Settings
 from solver.hsw.pool import HSWBrowserPool, find_stealth_chrome_executable
 from solver.protocol.motion import generate_human_trajectory
-from solver.schemas import ChallengeType, HCaptchaSolution, HCaptchaTaskPayload
+from solver.schemas import ChallengeType, HCaptchaSolution, HCaptchaTaskPayload, parse_playwright_proxy
 from solver.vision.engine import VisionEngine
 from solver.vision.prompt_parser import parse_prompt
 
@@ -108,11 +108,12 @@ class BrowserWidgetSolver:
                 self._cached_ua = str(ua)
 
             rq_attr = f' data-rqdata="{rqdata}"' if rqdata else ""
+            size_attr = ' data-size="invisible"' if task.isInvisible else ""
             html = (
                 "<!doctype html><html><head><meta charset='utf-8'>"
                 "<script src='https://js.hcaptcha.com/1/api.js' async defer></script></head>"
                 "<body><form>"
-                f"<div id='hc' class='h-captcha' data-sitekey='{task.websiteKey}'{rq_attr}></div>"
+                f"<div id='hc' class='h-captcha' data-sitekey='{task.websiteKey}'{size_attr}{rq_attr}></div>"
                 "</form></body></html>"
             )
 
@@ -122,14 +123,21 @@ class BrowserWidgetSolver:
             await page.route(harness_url, _serve_harness)
             await page.goto(harness_url, wait_until="domcontentloaded")
 
-            checkbox_frame = page.frame_locator("iframe[src*='hcaptcha.com'][src*='checkbox']")
-            checkbox = checkbox_frame.locator("#checkbox")
-            await checkbox.wait_for(state="visible", timeout=18000)
-            box = await checkbox.bounding_box()
-            if box:
-                await self._human_click(page, box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+            if task.isInvisible:
+                await page.wait_for_function(
+                    "() => window.hcaptcha && typeof window.hcaptcha.execute === 'function'",
+                    timeout=18000,
+                )
+                await HSWBrowserPool._eval_main(page, "() => window.hcaptcha.execute()")
             else:
-                await checkbox.click(timeout=5000)
+                checkbox_frame = page.frame_locator("iframe[src*='hcaptcha.com'][src*='checkbox']")
+                checkbox = checkbox_frame.locator("#checkbox")
+                await checkbox.wait_for(state="visible", timeout=18000)
+                box = await checkbox.bounding_box()
+                if box:
+                    await self._human_click(page, box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+                else:
+                    await checkbox.click(timeout=5000)
 
             challenge_frame = page.frame_locator("iframe[src*='hcaptcha.com'][src*='challenge']")
             prompt_loc = challenge_frame.locator(".prompt-text")
@@ -149,7 +157,11 @@ class BrowserWidgetSolver:
                 # Solve 1 or more sub-pages (e.g. Page 1 "Next" -> Page 2 "Verify") within the same round
                 try:
                     for _sub_page in range(4):
-                        submitted_action, last_ctype, prev_sig = await self._solve_challenge_dom(page, challenge_frame)
+                        submitted_action, last_ctype, prev_sig = await self._solve_challenge_dom(
+                            page,
+                            challenge_frame,
+                            proxy=proxy,
+                        )
                         if submitted_action == "next":
                             await self._wait_for_subpage_transition(challenge_frame, prev_sig, timeout=2.2)
                             continue
@@ -232,7 +244,7 @@ class BrowserWidgetSolver:
         else:
             launch_kw["channel"] = "chromium"
         if proxy:
-            launch_kw["proxy"] = {"server": proxy}
+            launch_kw["proxy"] = parse_playwright_proxy(proxy)
 
         if self._settings.browser_backend in ("patchright", "cloakbrowser"):
             try:
@@ -369,7 +381,12 @@ class BrowserWidgetSolver:
         await asyncio.sleep(random.uniform(0.07, 0.12))
         await page.mouse.up()
 
-    async def _solve_challenge_dom(self, page: Any, challenge_frame: Any) -> tuple[str, str, str]:
+    async def _solve_challenge_dom(
+        self,
+        page: Any,
+        challenge_frame: Any,
+        proxy: str | None = None,
+    ) -> tuple[str, str, str]:
         """Solve the currently visible sub-page and return `(submit_action, challenge_type, media_sig)`."""
         question = (await challenge_frame.locator(".prompt-text").inner_text(timeout=5000)).strip()
         ex_bytes: list[bytes] = []
@@ -396,18 +413,24 @@ class BrowserWidgetSolver:
                 m = re.search(r'url\(["\']?(.*?)["\']?\)', style)
                 urls.append(m.group(1) if (m and m.group(1).startswith("http")) else None)
 
-            async with httpx.AsyncClient(timeout=12.0) as hc:
-                async def _fetch_tile(i: int, u: str | None) -> bytes:
-                    if u:
-                        try:
-                            resp = await hc.get(u)
-                            if resp.status_code == 200 and resp.content:
-                                return resp.content
-                        except Exception:
-                            pass
-                    return await tiles.nth(i).screenshot()
+            # Route tile fetches through the same proxy to avoid leaking the host IP; fallback to DOM screenshot on error
+            img_bytes: list[bytes] = []
+            try:
+                async with httpx.AsyncClient(timeout=12.0, proxy=proxy) as hc:
+                    async def _fetch_tile(i: int, u: str | None) -> bytes:
+                        if u:
+                            try:
+                                resp = await hc.get(u)
+                                if resp.status_code == 200 and resp.content:
+                                    return resp.content
+                            except Exception:
+                                pass
+                        return await tiles.nth(i).screenshot()
 
-                img_bytes = list(await asyncio.gather(*[_fetch_tile(i, u) for i, u in enumerate(urls)]))
+                    img_bytes = list(await asyncio.gather(*[_fetch_tile(i, u) for i, u in enumerate(urls)]))
+            except Exception as exc:
+                logger.debug(f"Proxy httpx client unavailable ({exc}); capturing tile screenshots from browser DOM")
+                img_bytes = [await tiles.nth(i).screenshot() for i in range(tile_count)]
 
             vis = await self._vision.solve_from_bytes(
                 ChallengeType.IMAGE_LABEL_BINARY,

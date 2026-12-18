@@ -127,3 +127,38 @@ def test_capsolver_api_lifecycle_and_auth(monkeypatch):
         # Health & metrics
         assert client.get("/health").json()["status"] == "ok"
         assert client.get("/metrics").json()["tasks"]["ready"] == 1
+
+
+def test_proxy_normalization_and_playwright_split():
+    from solver.schemas import HCaptchaTaskPayload, parse_playwright_proxy
+    from solver.vision.engine import VisionEngine
+
+    # CapSolver split proxy fields with special characters in password
+    payload = HCaptchaTaskPayload(
+        type="HCaptchaTask",
+        websiteURL="https://example.com",
+        websiteKey="site-1",
+        proxyType="http",
+        proxyAddress="192.0.2.10",
+        proxyPort=8080,
+        proxyLogin="user@domain",
+        proxyPassword="p@ss:word/1",
+        userAgent="   ",
+    )
+    assert payload.userAgent is None
+    assert payload.proxy == "http://user%40domain:p%40ss%3Aword%2F1@192.0.2.10:8080"
+
+    pw_proxy = parse_playwright_proxy(payload.proxy)
+    assert pw_proxy == {
+        "server": "http://192.0.2.10:8080",
+        "username": "user@domain",
+        "password": "p@ss:word/1",
+    }
+
+    # Plain proxy without credentials
+    assert parse_playwright_proxy("socks5://10.0.0.5:1080") == {"server": "socks5://10.0.0.5:1080"}
+
+    # Verify Settings.clip_batch_size propagates to ClipTileClassifier
+    eng = VisionEngine(Settings(clip_batch_size=4, device="cpu"))
+    assert eng.clip._default_batch_size == 4
+    eng.close()

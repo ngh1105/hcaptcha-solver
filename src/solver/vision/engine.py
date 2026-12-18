@@ -61,6 +61,7 @@ class VisionEngine:
             device=self._device,
             use_fp16=settings.use_fp16,
             default_threshold=settings.clip_threshold,
+            batch_size=settings.clip_batch_size,
             cache_dir=settings.model_cache_dir,
         )
         self.area = AreaDetector(

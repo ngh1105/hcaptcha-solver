@@ -68,6 +68,7 @@ class ClipTileClassifier:
         device: str = "cuda",
         use_fp16: bool = True,
         default_threshold: float = 0.52,
+        batch_size: int = 9,
         cache_dir: Path | None = None,
     ) -> None:
         self._model_name = model_name
@@ -75,6 +76,7 @@ class ClipTileClassifier:
         self._device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
         self._use_fp16 = use_fp16 and self._device == "cuda"
         self._default_threshold = default_threshold
+        self._default_batch_size = max(1, batch_size)
         self._cache_dir = str(cache_dir) if cache_dir else None
 
         self._model: Any = None
@@ -179,7 +181,7 @@ class ClipTileClassifier:
             self._taxonomy_cache[cache_key] = (g_names, proto_mat)
         return g_names, proto_mat
 
-    def encode_images(self, images: list[Image.Image], batch_size: int = 16) -> np.ndarray:
+    def encode_images(self, images: list[Image.Image], batch_size: int | None = None) -> np.ndarray:
         if not images:
             return np.zeros((0, 512), dtype=np.float32)
         self.load()
@@ -187,9 +189,10 @@ class ClipTileClassifier:
 
         feats: list[torch.Tensor] = []
         dtype = torch.float16 if self._use_fp16 else torch.float32
+        step = max(1, batch_size if batch_size is not None else max(16, self._default_batch_size))
         with torch.inference_mode():
-            for start in range(0, len(images), max(1, batch_size)):
-                chunk = images[start : start + max(1, batch_size)]
+            for start in range(0, len(images), step):
+                chunk = images[start : start + step]
                 tensors = torch.stack([self._preprocess(img.convert("RGB")) for img in chunk]).to(
                     device=self._device,
                     dtype=dtype,
@@ -198,7 +201,7 @@ class ClipTileClassifier:
                 feats.append(emb.cpu())
         return torch.cat(feats, dim=0).numpy()
 
-    def score_tiles(self, images: list[Image.Image], parsed: ParsedPrompt, batch_size: int = 9) -> list[float]:
+    def score_tiles(self, images: list[Image.Image], parsed: ParsedPrompt, batch_size: int | None = None) -> list[float]:
         """Return calibrated [0..1] probability that each tile matches `parsed`."""
         if not images:
             return []
@@ -214,7 +217,7 @@ class ClipTileClassifier:
 
         dtype = torch.float16 if self._use_fp16 else torch.float32
         scores: list[float] = []
-        step = max(1, batch_size)
+        step = max(1, batch_size if batch_size is not None else self._default_batch_size)
         with torch.inference_mode():
             for start in range(0, len(images), step):
                 chunk = images[start : start + step]
